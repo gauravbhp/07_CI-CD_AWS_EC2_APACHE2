@@ -1,74 +1,92 @@
 
-name: This is test CI/CD Pipeline
+name: Deploy website to Apache2 on EC2
 
 on:
   push:
     branches:
       - main
 
+permissions:
+  contents: read
+
 concurrency:
   group: apache2-ec2-deploy
   cancel-in-progress: true
 
 jobs:
-  build:
+  build-and-deploy:
     runs-on: ubuntu-latest
+    env:
+      IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/apache2-website
 
     steps:
-      - name: Check the code
+      - name: Check out the code
         uses: actions/checkout@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and publish Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:latest
+            ${{ env.IMAGE_NAME }}:${{ github.sha }}
 
       - name: Configure SSH
         env:
           EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
-          IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/apache2-website
         run: |
           test -n "$EC2_SSH_KEY" || { echo "EC2_SSH_KEY secret is required"; exit 1; }
           test -n "$EC2_HOST" || { echo "EC2_HOST secret is required"; exit 1; }
           test -n "$EC2_USER" || { echo "EC2_USER secret is required"; exit 1; }
+
           install -m 700 -d "$HOME/.ssh"
           printf '%s\n' "$EC2_SSH_KEY" > "$HOME/.ssh/ec2_deploy_key"
           chmod 600 "$HOME/.ssh/ec2_deploy_key"
+
           ssh-keyscan -H -T 10 "$EC2_HOST" > "$HOME/.ssh/known_hosts"
           test -s "$HOME/.ssh/known_hosts" || { echo "Could not retrieve EC2 SSH host keys"; exit 1; }
           chmod 600 "$HOME/.ssh/known_hosts"
 
-      - name: Package website
-        run: |
-          tar -czf site.tar.gz -- ./*.html ./assets ./images
-
-      - name: Deploy to EC2
+      - name: Deploy container to EC2
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
         run: |
-          scp -i "$HOME/.ssh/ec2_deploy_key" \
-            -o BatchMode=yes \
-            -o StrictHostKeyChecking=yes \
-            site.tar.gz "$EC2_USER@$EC2_HOST:/tmp/nginx-site-${GITHUB_SHA}.tar.gz"
-
           ssh -i "$HOME/.ssh/ec2_deploy_key" \
             -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
-            "$EC2_USER@$EC2_HOST" "bash -s -- '$GITHUB_SHA'" <<'REMOTE'
+            "$EC2_USER@$EC2_HOST" "bash -s -- '$IMAGE_NAME' '$GITHUB_SHA'" <<'REMOTE'
           set -euo pipefail
+
+          if [ "$#" -ne 2 ]; then
+            echo "Expected image and tag arguments" >&2
+            exit 1
+          fi
+
           image="$1"
           tag="$2"
 
           if ! command -v docker >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install apache2 -y
             sudo apt-get install -y docker.io
           fi
 
           sudo systemctl enable --now docker
-          sudo docker pull "$image:$tag"
 
           if command -v apache2 >/dev/null 2>&1 && sudo systemctl is-active --quiet apache2; then
             sudo systemctl disable --now apache2
           fi
+
+          sudo docker pull "$image:$tag"
 
           existing_container="$(sudo docker ps -aq --filter name=^/apache2-website$)"
           if [ -n "$existing_container" ]; then
@@ -92,20 +110,5 @@ jobs:
           echo "The deployed website did not pass its HTTP health check" >&2
           exit 1
           REMOTE
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Build and publish Docker image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: |
-            ${{ env.IMAGE_NAME }}:latest
-            ${{ env.IMAGE_NAME }}:${{ github.sha }}
 
 
